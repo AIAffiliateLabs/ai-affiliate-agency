@@ -12,7 +12,7 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
-ENGINEER_VERSION = "1.0.0"
+ENGINEER_VERSION = "1.1.0"
 LEGACY_SOURCE_EXCERPT_LIMIT = 3500
 LEGACY_SEMANTIC_PROMPT_LIMIT = 3000
 
@@ -95,6 +95,149 @@ def _find_source_record(source_pages: list[dict], url: str) -> tuple[int | None,
 def _check_result(name: str, status: str, details: str, severity: str = "info") -> dict:
     return {"check": name, "status": status, "severity": severity, "details": details}
 
+
+
+_PLAN_TERMS = {"plan", "plans", "tier", "tiers", "basic", "standard", "pro", "enterprise"}
+_ACTION_TERMS = {"automation", "integration", "action", "allowance", "limit", "api", "call", "month", "daily"}
+_ACTION_CORE_TERMS = {"automation", "integration", "action", "allowance", "limit", "api"}
+_STOP_TERMS = {
+    "the", "a", "an", "and", "or", "of", "to", "for", "from", "in", "on", "with", "by",
+    "is", "are", "be", "been", "being", "as", "at", "that", "this", "these", "those", "it",
+    "its", "their", "they", "you", "your", "we", "our", "can", "may", "will", "would",
+    "should", "could", "must", "while", "which", "who", "what", "when", "where", "how",
+    "include", "includes", "included", "including", "specific", "various", "different", "chosen",
+    "subject", "higher", "lower", "every", "each", "some", "such", "also", "only", "not",
+}
+
+
+def _normalized_terms(value: Any) -> set[str]:
+    """Small deterministic tokenizer for conservative editorial regression checks."""
+    raw = re.findall(r"[a-z0-9]+", str(value or "").casefold())
+    aliases = {
+        "automated": "automation", "automating": "automation", "automations": "automation",
+        "integrations": "integration", "integrate": "integration", "integrated": "integration",
+        "actions": "action", "allowances": "allowance", "limits": "limit", "limiting": "limit",
+        "tiers": "tier", "plans": "plan", "monthly": "month", "months": "month",
+        "calls": "call", "apis": "api",
+    }
+    return {aliases.get(token, token) for token in raw if token not in _STOP_TERMS and len(token) > 1}
+
+
+def audit_claim_fact_traceability(semantic_claims: list[dict], bundle_facts: list[dict]) -> list[dict]:
+    """Find plan/action claims that have shared facts available but no claim-level fact links.
+
+    This deliberately does not change a claim verdict. It reports missing traceability only.
+    """
+    facts = [item for item in bundle_facts if isinstance(item, dict) and str(item.get("metric", "")).casefold() == "actions_per_month"]
+    findings: list[dict] = []
+    if not facts:
+        return findings
+    for row in semantic_claims:
+        claim = str(_dict(row).get("claim", ""))
+        terms = _normalized_terms(claim)
+        if not (terms & _ACTION_CORE_TERMS and terms & _PLAN_TERMS):
+            continue
+        matched_facts = []
+        for fact in facts:
+            tier = str(fact.get("plan_tier", "")).casefold()
+            # If a claim names a specific tier, require that tier. "Higher tiers" after
+            # Standard also refers to the higher Pro tier represented in the bundle.
+            explicit_tiers = terms & {"basic", "standard", "pro", "enterprise"}
+            if explicit_tiers:
+                relevant = tier in explicit_tiers
+                if "standard" in explicit_tiers and ("higher" in terms or "tier" in terms):
+                    relevant = relevant or tier == "pro"
+            else:
+                relevant = True
+            if relevant:
+                matched_facts.append(fact)
+        if not matched_facts:
+            continue
+        required_fact_ids = sorted({str(item.get("fact_id", "")) for item in matched_facts if item.get("fact_id")})
+        required_source_ids = sorted({str(item.get("source_id", "")) for item in matched_facts if item.get("source_id")})
+        row_obj = _dict(row)
+        linked_fact_ids = set()
+        for key in ("supporting_fact_ids", "structured_fact_ids", "evidence_fact_ids"):
+            linked_fact_ids.update(str(value) for value in _list(row_obj.get(key)))
+        linked_source_ids = set(str(value) for value in _list(row_obj.get("supporting_source_ids")))
+        missing_fact_ids = sorted(set(required_fact_ids) - linked_fact_ids)
+        missing_source_ids = sorted(set(required_source_ids) - linked_source_ids)
+        if missing_fact_ids or missing_source_ids:
+            findings.append({
+                "claim_id": str(row_obj.get("claim_id", "unknown")),
+                "claim": claim[:500],
+                "verdict": row_obj.get("verdict", "unknown"),
+                "required_source_ids": required_source_ids,
+                "missing_source_ids": missing_source_ids,
+                "required_fact_ids": required_fact_ids,
+                "missing_fact_ids": missing_fact_ids,
+                "note": "The source/fact exists in the shared bundle, but the semantic claim row does not carry an explicit claim-level reference. No verdict has been upgraded."
+            })
+    return findings
+
+
+def detect_quarantined_claim_leakage(public_text: str, quarantined_claims: list[dict]) -> list[dict]:
+    """Detect selected high-risk rephrasings of quarantined plan/action claims in public copy.
+
+    This is a deterministic heuristic, not general semantic entailment. It only flags
+    close plan/action concept overlap and never decides factual truth.
+    """
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n", str(public_text or "")) if part.strip()]
+    results: list[dict] = []
+    for item in quarantined_claims:
+        row = _dict(item)
+        status = str(row.get("status", "")).casefold()
+        if "removed_from_public_copy" not in status:
+            continue
+        claim = str(row.get("removed_text") or row.get("claim") or "")
+        claim_terms = _normalized_terms(claim)
+        if not (claim_terms & _ACTION_CORE_TERMS and claim_terms & _PLAN_TERMS):
+            continue
+        claim_action_terms = claim_terms & _ACTION_TERMS
+        best = None
+        for paragraph in paragraphs:
+            para_terms = _normalized_terms(paragraph)
+            if not (para_terms & _PLAN_TERMS):
+                continue
+            shared_action = claim_action_terms & para_terms
+            # Requiring several domain-specific terms avoids flagging generic product prose.
+            if len(shared_action) < 3:
+                continue
+            explicit_tier_terms = claim_terms & {"basic", "standard", "pro", "enterprise"}
+            if explicit_tier_terms and not (explicit_tier_terms & para_terms):
+                # "higher tiers" is allowed to overlap a Pro/Enterprise plan paragraph.
+                if not ("higher" in claim_terms and (para_terms & {"pro", "enterprise"})):
+                    continue
+            overlap = len(shared_action) + len((claim_terms & para_terms) - shared_action)
+            candidate = {
+                "claim_id": str(row.get("claim_id", "unknown")),
+                "removed_claim": claim[:400],
+                "matched_public_excerpt": paragraph[:600],
+                "shared_domain_terms": sorted(shared_action),
+                "overlap_term_count": overlap,
+            }
+            if best is None or candidate["overlap_term_count"] > best["overlap_term_count"]:
+                best = candidate
+        if best:
+            results.append(best)
+    return results
+
+
+def audit_cta_semantic_alignment(cta_report: dict) -> list[dict]:
+    """Return explicit CTA destination/anchor mismatches from the deterministic CTA audit."""
+    report = _dict(cta_report)
+    findings = []
+    for item in _list(report.get("findings")):
+        row = _dict(item)
+        kind = str(row.get("type", "")).casefold()
+        if "cta_semantic_destination_mismatch" in kind or "destination_mismatch" in kind:
+            findings.append({
+                "url": row.get("url"),
+                "anchor_text": row.get("anchor_text"),
+                "severity": row.get("severity", "review_required"),
+                "reason": row.get("reason", "CTA label and destination intent do not align."),
+            })
+    return findings
 
 def diagnose_content_result(content_result: dict, workflow_result: dict | None = None, workflow_signature_check: dict | None = None) -> dict:
     """Run deterministic diagnostics on a captured Content Creation API response."""
@@ -353,7 +496,95 @@ def diagnose_content_result(content_result: dict, workflow_result: dict | None =
                 "recommended_action": "Keep status=not_configured and tracking_tested=false until a real link is supplied and tested."
             })
 
-    # 4) Workflow-level checks, if a paired workflow response was supplied.
+    # 4) Claim-level evidence traceability: a bundle-level pass is not enough.
+    traceability_gaps = audit_claim_fact_traceability(claim_rows, bundle_facts)
+    checks.append(_check_result(
+        "claim_fact_traceability", "failed" if traceability_gaps else "passed",
+        f"{len(traceability_gaps)} plan/action claims lack explicit claim-level links to their relevant structured facts." if traceability_gaps else "Relevant plan/action claims carry explicit source and structured-fact references.",
+        "high" if traceability_gaps else "info"
+    ))
+    if traceability_gaps:
+        findings.append({
+            "finding_id": "SEM-003", "severity": "high", "subsystem": "Semantic Review",
+            "title": "Shared evidence exists but is not mapped to individual claims",
+            "details": "The Evidence Bundle is passed to the semantic reviewer, but one or more plan/action claim rows do not identify the exact source and structured fact IDs that support or need review.",
+            "affected_claims": traceability_gaps,
+            "recommended_action": "Extend semantic claim reconciliation to preserve supporting_source_ids and supporting_fact_ids per claim. Keep unclear claims unclear until reviewed; do not infer support from bundle-level presence alone."
+        })
+
+    # 5) A quarantined claim must not reappear in public copy under a close paraphrase.
+    quarantined = _list(qc.get("quarantined_public_claims"))
+    public_text = str(result.get("public_content") or result.get("content") or "")
+    quarantine_leaks = detect_quarantined_claim_leakage(public_text, quarantined)
+    checks.append(_check_result(
+        "quarantined_claim_exclusion", "failed" if quarantine_leaks else "passed",
+        f"{len(quarantine_leaks)} removed plan/action claims have a close concept match in public copy." if quarantine_leaks else "No close plan/action matches for quarantined claims were detected in public copy.",
+        "high" if quarantine_leaks else "info"
+    ))
+    if quarantine_leaks:
+        findings.append({
+            "finding_id": "SEM-002", "severity": "high", "subsystem": "Public Copy Integrity",
+            "title": "Quarantined claims may remain in public copy as paraphrases",
+            "details": "A claim marked removed from public copy has a close plan/action concept match in the final audience-facing text.",
+            "affected_claims": quarantine_leaks,
+            "recommended_action": "Compare the final public copy against the quarantined claim ledger, remove or substantiate the matching statements, and add regression tests for paraphrase leakage. This heuristic flags candidates for review; it does not prove semantic equivalence."
+        })
+
+    # 6) CTA destination intent must match its anchor text.
+    cta_report = _dict(result.get("cta_intelligence"))
+    cta_mismatches = audit_cta_semantic_alignment(cta_report)
+    checks.append(_check_result(
+        "cta_semantic_alignment", "failed" if cta_mismatches else "passed",
+        f"{len(cta_mismatches)} CTA destination/anchor mismatches were reported." if cta_mismatches else "No CTA destination/anchor mismatches were reported.",
+        "high" if cta_mismatches else "info"
+    ))
+    if cta_mismatches:
+        findings.append({
+            "finding_id": "CTA-001", "severity": "high", "subsystem": "CTA Validation",
+            "title": "CTA label does not match the destination program type",
+            "details": "One or more calls to action label a different partner/program destination as the affiliate program.",
+            "affected_links": cta_mismatches,
+            "recommended_action": "Use destination-specific anchor text (for example, distinguish affiliate program, solution partner program, and referral partner agreement) or remove the unrelated link."
+        })
+
+    # 7) Editorial and SEO flags that currently block a ready-for-approval draft.
+    editorial = _dict(qc.get("editorial_quality_check") or result.get("editorial_quality_check"))
+    editorial_checks = _dict(editorial.get("checks"))
+    assessment_present = editorial_checks.get("critical_product_assessment_present", editorial.get("critical_product_assessment_present"))
+    if assessment_present is not None:
+        assessment_ok = assessment_present is True
+        checks.append(_check_result(
+            "editorial_product_assessment", "passed" if assessment_ok else "failed",
+            "A source-grounded practical product assessment is present." if assessment_ok else "The editorial audit requests a practical assessment of product fit, buyer considerations, or limitations.",
+            "medium" if not assessment_ok else "info"
+        ))
+        if not assessment_ok:
+            findings.append({
+                "finding_id": "EDIT-001", "severity": "medium", "subsystem": "Editorial Quality",
+                "title": "Practical product assessment is missing",
+                "details": "The editorial QA flag is false for critical_product_assessment_present.",
+                "recommended_action": "Add a source-grounded buyer-fit/limitations section without claiming hands-on experience or unsupported product qualities."
+            })
+
+    seo = _dict(result.get("seo_quality_check"))
+    seo_checks = _dict(seo.get("checks"))
+    keyword_title = seo_checks.get("primary_keyword_in_title")
+    if keyword_title is not None:
+        seo_ok = keyword_title is True
+        checks.append(_check_result(
+            "seo_primary_keyword_alignment", "passed" if seo_ok else "failed",
+            "The primary keyword is present in the SEO title." if seo_ok else "The primary keyword is not present in the SEO title.",
+            "medium" if not seo_ok else "info"
+        ))
+        if not seo_ok:
+            findings.append({
+                "finding_id": "SEO-001", "severity": "medium", "subsystem": "SEO Quality",
+                "title": "Primary keyword is missing from SEO title",
+                "details": f"primary_keyword={seo.get('primary_keyword')!r}; seo_title={seo.get('seo_title')!r}.",
+                "recommended_action": "Revise the SEO title to naturally include the primary keyword, then rerun the SEO formatting checks. This is a relevance check, not a ranking guarantee."
+            })
+
+    # 8) Workflow-level checks, if a paired workflow response was supplied.
     workflow_summary = None
     if workflow:
         workflow_summary = {
@@ -495,7 +726,7 @@ def diagnose_content_result(content_result: dict, workflow_result: dict | None =
             })
 
     critical = any(item["severity"] == "critical" for item in findings)
-    high = any(item["severity"] == "high" for item in findings)
+    high = any(item["severity"] in {"high", "medium"} for item in findings)
     overall = "critical" if critical else "issues_found" if high else "passed"
     return {
         "engine": "AI Engineer — System Intelligence & Reliability",
@@ -514,11 +745,15 @@ def diagnose_content_result(content_result: dict, workflow_result: dict | None =
             "shared_bundle_sources": len(bundle_sources),
             "structured_action_facts": len(extracted_facts),
             "numeric_normalizer_values_by_plan": numeric_values,
+            "claim_fact_traceability_gaps": len(traceability_gaps),
+            "quarantined_claim_leak_candidates": len(quarantine_leaks),
+            "cta_semantic_mismatches": len(cta_mismatches),
         },
         "limitations": [
             "This report diagnoses captured outputs; it does not independently verify a provider's legal ownership or current commercial terms.",
             "AI-screened supported claims remain unverified and require human confirmation.",
             "A pass means the tested invariants passed, not that every factual statement in the article is true.",
+            "Claim-to-fact and quarantine-leakage checks are deterministic heuristics; they flag missing traceability or close concept matches for review and do not perform authoritative semantic entailment.",
         ],
         "production_changes_applied": False,
         "deployment_performed": False,
@@ -577,7 +812,9 @@ def audit_source_code(source_text: str, engine_source_text: str | None = None) -
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             }
             required_engine_functions = {
-                "diagnose_content_result", "audit_source_code", "build_ai_review_prompt"
+                "diagnose_content_result", "audit_source_code", "build_ai_review_prompt",
+                "audit_claim_fact_traceability", "detect_quarantined_claim_leakage",
+                "audit_cta_semantic_alignment",
             }
             missing_engine_functions = sorted(required_engine_functions - engine_functions)
             dangerous_calls = []
@@ -604,6 +841,22 @@ def audit_source_code(source_text: str, engine_source_text: str | None = None) -
                     "title": "AI Engineer module is incomplete or contains a prohibited execution/write call",
                     "details": engine_details,
                     "recommended_action": "Review the AI Engineer module source, remove unsafe calls, and rerun the full regression suite."
+                })
+            expanded_checks_ok = {
+                "audit_claim_fact_traceability", "detect_quarantined_claim_leakage",
+                "audit_cta_semantic_alignment"
+            }.issubset(engine_functions)
+            checks.append(_check_result(
+                "expanded_content_output_integrity_audits", "passed" if expanded_checks_ok else "failed",
+                "Claim/fact traceability, quarantine leakage, and CTA alignment audits are available." if expanded_checks_ok else "One or more expanded content-output integrity audits are missing.",
+                "info" if expanded_checks_ok else "high"
+            ))
+            if not expanded_checks_ok:
+                findings.append({
+                    "finding_id": "CODE-013", "severity": "high", "subsystem": "AI Engineer Capability",
+                    "title": "Expanded content-output integrity audits are missing",
+                    "details": "The module does not expose all required v1.1 audit helpers.",
+                    "recommended_action": "Restore the missing deterministic audit helpers and rerun all regression fixtures."
                 })
         except SyntaxError as error:
             checks.append(_check_result("ai_engineer_module_integrity", "failed", str(error), "critical"))
